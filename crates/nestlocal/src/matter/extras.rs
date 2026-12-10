@@ -1743,7 +1743,7 @@ mod tests {
         let schedule = FanSchedule {
             dataver: Dataver::new(0),
             nest: nest(
-                fields! {"fan_duty_cycle" => 1800,
+                fields! {"fan_mode" => "auto", "fan_duty_cycle" => 1800,
                 "fan_duty_start_time" => 25_200, "fan_duty_end_time" => 82_800},
                 fields! {},
             ),
@@ -1761,7 +1761,15 @@ mod tests {
         assert_eq!(field(&schedule.nest, "device", "fan_duty_cycle").as_f64(), Some(3600.0));
         assert_eq!(field(&schedule.nest, "device", "fan_duty_start_time").as_f64(), Some(0.0));
         assert_eq!(field(&schedule.nest, "device", "fan_duty_end_time").as_f64(), Some(43_200.0));
-        assert_eq!(code(change(40, 4)), ErrorCode::ConstraintError);
+        assert_eq!(schedule.setting(40).unwrap().choices.len(), 60);
+        // Modes 0-3 retain their original meanings; new minutes are appended.
+        for (mode, minutes) in [(0, 15), (1, 30), (2, 45), (3, 60), (4, 1), (22, 20), (59, 59)] {
+            change(40, mode).unwrap();
+            assert_eq!(field(&schedule.nest, "device", "fan_duty_cycle").as_f64(), Some(f64::from(minutes * 60)));
+            assert_eq!(schedule.current_mode(ctx(40)).unwrap(), mode);
+            assert_eq!(field(&schedule.nest, "device", "fan_mode"), "auto");
+        }
+        assert_eq!(code(change(40, 60)), ErrorCode::ConstraintError);
         assert_eq!(code(change(42, 24)), ErrorCode::ConstraintError);
         assert_eq!(code(change(43, 0)), ErrorCode::NotFound);
         // A unit that has said nothing: always on, all day.

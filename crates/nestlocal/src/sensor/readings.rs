@@ -19,8 +19,11 @@ fn sample(line: &str) -> Option<(&str, i64, f64)> {
         return None;
     }
     let at = NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S").ok()?.and_utc().timestamp();
-    let value = fields.split_ascii_whitespace().next()?.parse::<f64>().ok()?;
-    value.is_finite().then_some((bucket, at, value))
+    // Keep an identified invalid report as a timestamped tombstone. Dropping
+    // it would leave the previous valid temperature regulating until expiry,
+    // and removing it would let an older out-of-order report resurrect it.
+    let value = fields.split_ascii_whitespace().next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(f64::NAN);
+    Some((bucket, at, value))
 }
 
 fn fresh(at: i64, now: i64) -> bool {
@@ -30,7 +33,12 @@ fn fresh(at: i64, now: i64) -> bool {
 impl Readings {
     pub fn temperature(&self, bucket: &str, now: i64) -> Option<f64> {
         let (at, temp) = *self.samples.lock().unwrap().get(bucket)?;
-        fresh(at, now).then_some(temp)
+        (fresh(at, now) && temp.is_finite()).then_some(temp)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, bucket: &str, at: i64, temperature: f64) {
+        self.samples.lock().unwrap().insert(bucket.into(), (at, temperature));
     }
 
     pub fn on_change(&self, f: impl Fn() + Send + Sync + 'static) {

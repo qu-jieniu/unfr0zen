@@ -846,6 +846,232 @@ fn external_and_official_sensors_follow_live_file_changes() {
     assert!(b.apply("mqtt", "paired_sensor", official).is_err());
 }
 
+fn physical_sample(bridge: &Bridge, id: &str, at: i64, temperature: f64) {
+    use crate::nlclient::eventlog::Reader;
+    let at = chrono::DateTime::from_timestamp(at, 0).unwrap().format("%Y-%m-%dT%H:%M:%S");
+    bridge.readings.line(&format!("{at} KR1Data \"kryptonite.{id}\" {temperature} 97"));
+}
+
+#[test]
+fn physical_sensor_state_uses_only_fresh_native_per_id_temperatures() {
+    use crate::sensor::paired::offer;
+    let b = test_bridge();
+    let ids = ["18B4300000000001", "18B4300000000002", "18B4300000000003"];
+    offer(&b, &[(ids[0], "Bedroom"), (ids[1], "Bedroom"), (ids[2], "Basement")]);
+    let now = chrono::Utc::now().timestamp();
+    for (id, temperature) in ids.into_iter().zip([19.0, 21.5, 16.25]) {
+        physical_sample(&b, id, now, temperature);
+    }
+    // Neither a bucket's current temperature nor a thermostat's selected
+    // reading proves a physical sample. A KR1Data trailing token is not battery.
+    b.store.merge(
+        &format!("kryptonite.{}", ids[0]),
+        &fields! {"current_temperature" => 50, "battery_level" => 80},
+        0,
+        0,
+        true,
+    );
+    assert_eq!(
+        b.paired_sensor_readings(now),
+        json!({
+            (ids[0]): {"temperature":19.0, "battery_level":null},
+            (ids[1]): {"temperature":21.5, "battery_level":null},
+            (ids[2]): {"temperature":16.25, "battery_level":null},
+        })
+    );
+    assert_eq!(b.paired_sensor_readings(now + 693)[ids[0]]["temperature"], Value::Null);
+    assert_eq!(b.paired_sensor_readings(now - 1)[ids[0]]["temperature"], Value::Null);
+    for temperature in [-30.01, 60.01] {
+        physical_sample(&b, ids[0], now, temperature);
+        assert_eq!(b.paired_sensor_readings(now)[ids[0]]["temperature"], Value::Null);
+    }
+    for temperature in [-30.0, 0.0, 60.0] {
+        physical_sample(&b, ids[0], now, temperature);
+        assert_eq!(b.paired_sensor_readings(now)[ids[0]]["temperature"], temperature);
+    }
+    offer(&b, &[(ids[0], "Office")]);
+    assert_eq!(b.paired_sensor_readings(now).as_object().unwrap().len(), 1);
+    offer(&b, &[]);
+    assert_eq!(b.shown(&fields! {}, &fields! {})["paired_sensor_readings"], json!({}));
+}
+
+#[test]
+fn physical_sensor_battery_requires_named_percent_and_fresh_unix_seconds() {
+    use crate::sensor::paired::offer;
+    let b = test_bridge();
+    let a = "18B4300000000001";
+    let other = "18B4300000000002";
+    offer(&b, &[(a, "Same room"), (other, "Same room")]);
+    let now: i64 = 1_800_000_000;
+    for (level, at, expected) in [
+        (json!(75), json!(now), json!(75.0)),
+        (json!(0), json!(now), json!(0.0)),
+        (json!(100), json!(now), json!(100.0)),
+        (json!(30), json!(now - 692), json!(30.0)),
+        (json!(30), json!(now - 693), Value::Null),
+        (json!(30), json!(now + 1), Value::Null),
+        (json!(30), json!(i64::MIN), Value::Null),
+        (json!(30), json!(now * 1000), Value::Null),
+        (json!(30), json!(now as f64 + 0.5), Value::Null),
+        (json!(30), json!(now.to_string()), Value::Null),
+        (json!(30), Value::Null, Value::Null),
+        (json!(-1), json!(now), Value::Null),
+        (json!(101), json!(now), Value::Null),
+        (json!("80"), json!(now), Value::Null),
+        (Value::Null, json!(now), Value::Null),
+    ] {
+        b.store.merge(
+            &format!("kryptonite.{a}"),
+            &fields! {"battery_level" => level, "last_updated_at" => at},
+            0,
+            0,
+            true,
+        );
+        let state = b.paired_sensor_readings(now);
+        assert_eq!(state[a]["battery_level"], expected);
+        assert_eq!(state[other]["battery_level"], Value::Null, "same room is not the same sensor");
+        assert_eq!(state[a]["temperature"], Value::Null, "battery cannot fabricate a temperature");
+    }
+}
+
+#[tokio::test]
+async fn physical_sensor_mqtt_discovery_expires_and_reconciles_each_measurement() {
+    use crate::nlclient::eventlog::Reader;
+    use crate::sensor::paired::offer;
+    use crate::thermostat::bridge::tests::external_sensor;
+    let b = test_bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let external = external_sensor(&b, dir.path());
+    let ids = ["18B4300000000001", "18B4300000000002", "18B4300000000003"];
+    offer(&b, &[(ids[0], "Bedroom"), (ids[1], "Bedroom"), (ids[2], "Basement")]);
+    b.store.merge("device.S", &fields! {"backplate_temperature" => 30}, 0, 0, true);
+    b.store.merge("shared.S", &fields! {"current_temperature" => 35}, 0, 0, true);
+    let now = chrono::Utc::now().timestamp();
+    physical_sample(&b, ids[0], now - 1, 19.0);
+    physical_sample(&b, ids[1], now, 21.5);
+    physical_sample(&b, ids[2], now, 16.25);
+    physical_sample(&b, external.bucket.strip_prefix("kryptonite.").unwrap(), now, 27.0);
+    b.store.merge(
+        &format!("kryptonite.{}", ids[1]),
+        &fields! {"battery_level" => 75, "last_updated_at" => now},
+        0,
+        0,
+        true,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broker = client::Broker::parse(&format!("tcp://{}", listener.local_addr().unwrap())).unwrap();
+    b.run(&broker, "", "", None, false);
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let mut buf = bytes::BytesMut::new();
+    client::tests::read_packet(&mut conn, &mut buf).await;
+    tokio::io::AsyncWriteExt::write_all(&mut conn, &[0x20, 2, 0, 0]).await.unwrap();
+    let mut configs = BTreeMap::new();
+    let state = loop {
+        let (topic, payload, retain) = published(&mut conn, &mut buf, |_, _| true).await;
+        if topic.starts_with("homeassistant/sensor/nestlocal_s/paired_") {
+            assert!(retain);
+            configs.insert(topic, serde_json::from_slice::<Value>(&payload).unwrap());
+        } else if topic == "nestlocal/S/state" {
+            assert!(retain);
+            break serde_json::from_slice::<Value>(&payload).unwrap();
+        }
+    };
+    assert_eq!(configs.len(), 6, "two measurements per physical sensor, no synthetic or backplate");
+    let readings = &state["paired_sensor_readings"];
+    assert_eq!(readings.as_object().unwrap().len(), 3);
+    for (id, temperature) in ids.into_iter().zip([19.0, 21.5, 16.25]) {
+        assert_eq!(readings[id]["temperature"], temperature);
+        assert_eq!(readings[id]["battery_level"], if id == ids[1] { json!(75.0) } else { Value::Null });
+        for metric in ["temperature", "battery_level"] {
+            let serial = id.to_ascii_lowercase();
+            let topic = format!("homeassistant/sensor/nestlocal_s/paired_{serial}_{metric}/config");
+            let c = &configs[&topic];
+            assert_eq!(c["unique_id"], format!("nestlocal_sensor_{serial}_{metric}"));
+            assert_eq!(c["device"]["identifiers"], json!([format!("nestlocal_sensor_{serial}")]));
+            assert_eq!(c["device"]["serial_number"], id);
+            assert_eq!(c["device"]["manufacturer"], "Google Nest");
+            assert_eq!(c["device"]["model"], "Nest Temperature Sensor");
+            assert_eq!(c["device"]["via_device"], "nestlocal_s");
+            assert_eq!(c["state_topic"], "nestlocal/S/state");
+            assert_eq!(c["availability_mode"], "all");
+            assert_eq!(c["availability"][0]["topic"], "nestlocal/S/availability");
+            assert_eq!(c["availability"][1]["topic"], "nestlocal/S/state");
+            assert!(c.get("availability_topic").is_none());
+            assert!(c.get("command_topic").is_none());
+        }
+    }
+    // An explicit reader tick expires only A; run()'s real callback sends the
+    // state without a bucket PUT. B and C remain cached and independently fresh.
+    b.readings.tick(now + 692);
+    let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == "nestlocal/S/state").await;
+    let stale: Value = serde_json::from_slice(&payload).unwrap();
+    assert!(retain);
+    assert_eq!(stale["paired_sensor_readings"][ids[0]]["temperature"], Value::Null);
+    assert_eq!(stale["paired_sensor_readings"][ids[1]]["temperature"], 21.5);
+    assert_eq!(stale["paired_sensor_readings"][ids[2]]["temperature"], 16.25);
+    assert!(stale["paired_sensor_readings"].get("backplate").is_none());
+    assert!(stale["paired_sensor_readings"].get(external.bucket.strip_prefix("kryptonite.").unwrap()).is_none());
+    assert_eq!(stale["paired_sensor_readings"][ids[1]]["battery_level"], 75.0);
+
+    // Expiring battery metadata must not hide a still-fresh temperature, nor
+    // borrow another sensor's battery or interpret the KR1Data trailing 97.
+    b.store.merge(
+        &format!("kryptonite.{}", ids[1]),
+        &fields! {"last_updated_at" => now - 693},
+        0,
+        0,
+        true,
+    );
+    let (_, payload, _) = published(&mut conn, &mut buf, |t, _| t == "nestlocal/S/state").await;
+    let expired_battery: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(expired_battery["paired_sensor_readings"][ids[1]]["temperature"], 21.5);
+    for id in ids {
+        assert_eq!(expired_battery["paired_sensor_readings"][id]["battery_level"], Value::Null);
+    }
+
+    // A room rename changes only metadata. Removing C clears both retained
+    // discovery entries and drops its state; B's identical label never aliases A.
+    offer(&b, &[(ids[0], "Office"), (ids[1], "Bedroom")]);
+    let mut changed = BTreeMap::new();
+    let roster_state = loop {
+        let (topic, payload, retain) = published(&mut conn, &mut buf, |_, _| true).await;
+        if topic.starts_with("homeassistant/sensor/nestlocal_s/paired_") {
+            assert!(retain);
+            changed.insert(topic, payload);
+        } else if topic == "nestlocal/S/state" {
+            break serde_json::from_slice::<Value>(&payload).unwrap();
+        }
+    };
+    for metric in ["temperature", "battery_level"] {
+        let renamed = format!("homeassistant/sensor/nestlocal_s/paired_{}_{metric}/config", ids[0].to_ascii_lowercase());
+        let c: Value = serde_json::from_slice(&changed[&renamed]).unwrap();
+        assert_eq!(c["unique_id"], configs[&renamed]["unique_id"]);
+        assert_eq!(c["device"]["identifiers"], configs[&renamed]["device"]["identifiers"]);
+        assert_eq!(c["device"]["name"], "Office");
+        let removed = format!("homeassistant/sensor/nestlocal_s/paired_{}_{metric}/config", ids[2].to_ascii_lowercase());
+        assert!(changed[&removed].is_empty(), "removed config must clear the retained entry");
+    }
+    assert_eq!(roster_state["paired_sensor_readings"].as_object().unwrap().len(), 2);
+    assert!(roster_state["paired_sensor_readings"].get(ids[2]).is_none());
+
+    // Re-adding the same physical serial recovers the same identity even
+    // under a different room label; no prior reading is reassigned to it.
+    offer(&b, &[(ids[0], "Office"), (ids[1], "Bedroom"), (ids[2], "Downstairs")]);
+    let topic = format!(
+        "homeassistant/sensor/nestlocal_s/paired_{}_temperature/config",
+        ids[2].to_ascii_lowercase()
+    );
+    let (_, payload, retain) = published(&mut conn, &mut buf, |t, _| t == topic).await;
+    let restored: Value = serde_json::from_slice(&payload).unwrap();
+    assert!(retain);
+    assert_eq!(restored["unique_id"], configs[&topic]["unique_id"]);
+    assert_eq!(restored["device"]["name"], "Downstairs");
+    let (_, payload, _) = published(&mut conn, &mut buf, |t, _| t == "nestlocal/S/state").await;
+    let restored_state: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(restored_state["paired_sensor_readings"][ids[2]]["temperature"], 16.25);
+    assert_eq!(restored_state["paired_sensor_readings"][ids[2]]["battery_level"], Value::Null);
+}
+
 #[test]
 fn retained_theme_deployment_commands_are_not_replayed() {
     let b = test_bridge();
@@ -894,4 +1120,44 @@ fn deployment_capability_is_cleared_only_if_themes_are_disabled() {
             assert_eq!(connection.queued_publish(topic), Some((Vec::new(), 1, true)));
         }
     }
+}
+
+#[tokio::test]
+async fn local_average_discovery_does_not_queue_or_retain_control_requests() {
+    use crate::sensor::paired::offer;
+    use crate::thermostat::bridge::tests::external_sensor;
+    let b = test_bridge();
+    b.announce(&fields! {}, &fields! {});
+    let topics = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    assert!(!topics.contains_key("homeassistant/switch/nestlocal_s/average_mode/config"));
+    assert!(!topics.contains_key("homeassistant/text/nestlocal_s/average_members/config"));
+    let dir = tempfile::tempdir().unwrap();
+    let _sensor = external_sensor(&b, dir.path());
+    let ids = ["18B4300000000001", "18B4300000000002"];
+    offer(&b, &[(ids[0], "Bedroom"), (ids[1], "Basement")]);
+    b.announce(&fields! {}, &fields! {});
+    let topics = b.mqtt.announced.lock().unwrap().clone().unwrap();
+    for (kind, key) in [("switch", "average_mode"), ("text", "average_members")] {
+        let topic = format!("homeassistant/{kind}/nestlocal_s/{key}/config");
+        let config: Value = serde_json::from_str(&topics[&topic]).unwrap();
+        assert_eq!(config["command_topic"], format!("nestlocal/S/set/{key}"));
+        assert_eq!(config["qos"], 0, "do not queue an old average intent behind Apple changes");
+        assert_eq!(config["retain"], false);
+    }
+    let topic = "homeassistant/sensor/nestlocal_s/average_temperature/config";
+    let config: Value = serde_json::from_str(&topics[topic]).unwrap();
+    assert_eq!(config["availability_mode"], "all");
+    assert_eq!(config["device_class"], "temperature");
+
+    let members = serde_json::to_vec(&ids).unwrap();
+    client::Handler::message(&*b, "nestlocal/S/set/average_members", &members, true);
+    assert_eq!(b.shown(&fields! {}, &fields! {})["average_members"], json!([]));
+    client::Handler::message(&*b, "nestlocal/S/set/average_members", &members, false);
+    assert_eq!(b.shown(&fields! {}, &fields! {})["average_members"], json!(ids));
+    client::Handler::message(&*b, "nestlocal/S/set/average_mode", b"ON", true);
+    assert_eq!(b.shown(&fields! {}, &fields! {})["average_enabled"], false);
+    client::Handler::message(&*b, "nestlocal/S/set/average_mode", b"ON", false);
+    let shown = b.shown(&fields! {}, &fields! {});
+    assert_eq!(shown["average_enabled"], true);
+    assert_eq!(shown["average_temperature"], Value::Null, "no average without fresh members");
 }

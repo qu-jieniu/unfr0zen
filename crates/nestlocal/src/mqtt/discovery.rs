@@ -156,6 +156,53 @@ impl Bridge {
         sensor(&mut add, "backplate_temperature", "Backplate temperature", "°C", "temperature", diag());
         if self.sensor.get().is_some() {
             sensor(&mut add, "external_temperature", "External temperature", "°C", "temperature", diag());
+            add(
+                "sensor",
+                "average_temperature",
+                "Local average temperature",
+                fields! {
+                    "value_template" => tmpl("average_temperature"),
+                    "unit_of_measurement" => "°C",
+                    "device_class" => "temperature",
+                    "state_class" => "measurement",
+                    "availability_topic" => Value::Null,
+                    "availability" => serde_json::json!([
+                        {"topic": format!("{}/availability", self.mqtt.base)},
+                        {
+                            "topic": st.clone(),
+                            "value_template": "{{ 'online' if value_json.get('average_enabled', false) and value_json.get('average_temperature') is number else 'offline' }}"
+                        }
+                    ]),
+                    "availability_mode" => "all",
+                },
+            );
+            add(
+                "switch",
+                "average_mode",
+                "Use local average",
+                fields! {
+                    "value_template" => on_off("average_enabled"),
+                    "command_topic" => format!("{set}average_mode"),
+                    "payload_on" => "ON",
+                    "payload_off" => "OFF",
+                    "qos" => 0,
+                    "retain" => false,
+                },
+            );
+            add(
+                "text",
+                "average_members",
+                "Local average sensor IDs",
+                fields! {
+                    "value_template" => "{{ value_json.get('average_members', []) | to_json }}",
+                    "command_topic" => format!("{set}average_members"),
+                    "entity_category" => "config",
+                    "mode" => "text",
+                    "max" => 255,
+                    "qos" => 0,
+                    "retain" => false,
+                },
+            );
         }
         if self.temperature_source().is_some() {
             add(
@@ -622,6 +669,53 @@ impl Bridge {
                     "options" => options,
                 },
             );
+        }
+        for choice in &menu.choices {
+            let bucket = format!("kryptonite.{}", choice.id);
+            if choice.id == "backplate" || self.sensor.get().is_some_and(|sensor| sensor.bucket == bucket) {
+                continue;
+            }
+            let sensor_id = format!("nestlocal_sensor_{}", choice.id.to_ascii_lowercase());
+            let sensor_device = fields! {
+                "identifiers" => [sensor_id.clone()],
+                "name" => if choice.label.is_empty() { choice.id.as_str() } else { choice.label.as_str() },
+                "manufacturer" => "Google Nest",
+                "model" => "Nest Temperature Sensor",
+                "serial_number" => choice.id.clone(),
+                "via_device" => id.clone(),
+            };
+            for (metric, label, unit, class) in [
+                ("temperature", "Temperature", "°C", "temperature"),
+                ("battery_level", "Battery", "%", "battery"),
+            ] {
+                let key = format!("paired_{}_{metric}", choice.id.to_ascii_lowercase());
+                let value = format!(
+                    "value_json.get('paired_sensor_readings', {{}}).get('{}', {{}}).get('{metric}')",
+                    choice.id
+                );
+                let mut extra = fields! {
+                    "unique_id" => format!("{sensor_id}_{metric}"),
+                    "default_entity_id" => format!("sensor.{sensor_id}_{metric}"),
+                    "device" => Value::Object(sensor_device.clone()),
+                    "value_template" => format!("{{{{ {value} }}}}"),
+                    "unit_of_measurement" => unit,
+                    "device_class" => class,
+                    "state_class" => "measurement",
+                    "availability_topic" => Value::Null,
+                    "availability" => serde_json::json!([
+                        {"topic": format!("{}/availability", self.mqtt.base)},
+                        {
+                            "topic": st.clone(),
+                            "value_template": format!("{{{{ 'online' if {value} is number else 'offline' }}}}")
+                        }
+                    ]),
+                    "availability_mode" => "all",
+                };
+                if metric == "battery_level" {
+                    extra.insert("entity_category".into(), "diagnostic".into());
+                }
+                add("sensor", &key, label, extra);
+            }
         }
         if let Some(themes) = self.themes() {
             // Its options follow the themes folder: a theme added or removed

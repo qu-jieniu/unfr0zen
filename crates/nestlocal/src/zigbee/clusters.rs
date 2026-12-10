@@ -865,7 +865,7 @@ impl Nest {
             }
             FAN_SCHEDULE_MINUTES_ENDPOINT => {
                 let minutes = number(dev.get("fan_duty_cycle")).map_or(60.0, |s| (s / 60.0).round());
-                ("Fan schedule run time", MINUTES, 15.0, 60.0, minutes)
+                ("Fan schedule run time", MINUTES, 1.0, 60.0, minutes)
             }
             FAN_SCHEDULE_START_ENDPOINT => ("Fan schedule start", HOURS, 0.0, 23.0, hour("fan_duty_start_time")),
             FAN_SCHEDULE_END_ENDPOINT => ("Fan schedule end", HOURS, 0.0, 23.0, hour("fan_duty_end_time")),
@@ -933,7 +933,10 @@ impl Nest {
             0x006A
                 if matches!(
                     endpoint,
-                    HOLD_DURATION_ENDPOINT | HOT_WATER_BOOST_ENDPOINT | HEAT_PUMP_BALANCE_ENDPOINT
+                    HOLD_DURATION_ENDPOINT
+                        | HOT_WATER_BOOST_ENDPOINT
+                        | HEAT_PUMP_BALANCE_ENDPOINT
+                        | FAN_SCHEDULE_MINUTES_ENDPOINT
                 ) =>
             {
                 Value::F32(1.0)
@@ -966,7 +969,11 @@ impl Nest {
                 self.apply("fan_timer_duration", &(v.round() as i64).to_string())
             }
             (0x0055, Value::F32(v)) if endpoint == FAN_SCHEDULE_MINUTES_ENDPOINT => {
-                self.apply("fan_schedule_minutes", &(v.round() as i64).to_string())
+                if v.fract() == 0.0 && (1.0..=60.0).contains(&v) {
+                    self.apply("fan_schedule_minutes", &(v as u8).to_string())
+                } else {
+                    status::INVALID_VALUE
+                }
             }
             (0x0055, Value::F32(v))
                 if endpoint == FAN_SCHEDULE_START_ENDPOINT || endpoint == FAN_SCHEDULE_END_ENDPOINT =>
@@ -1187,6 +1194,7 @@ impl Clusters for Nest {
                     endpoint,
                     HOLD_DURATION_ENDPOINT
                         | HOT_WATER_BOOST_ENDPOINT
+                        | FAN_SCHEDULE_MINUTES_ENDPOINT
                         | AUX_LOCKOUT_ENDPOINT
                         | COMPRESSOR_LOCKOUT_ENDPOINT
                         | HEAT_PUMP_BALANCE_ENDPOINT
@@ -1893,11 +1901,29 @@ mod tests {
         assert_eq!(n.write(29, BINARY_OUTPUT, 0x0055, Value::Bool(true)), status::SUCCESS);
         assert_eq!(n.view().dev["fan_mode"], "duty-cycle");
         assert_eq!(n.read(29, BINARY_OUTPUT, 0x0055), Some(Value::Bool(true)));
-        // Run time: 15, 30, 45 or 60 minutes per hour.
+        // Run time: whole minutes, 1-60, independently of the schedule switch.
         assert_eq!(n.read(7, ANALOG_OUTPUT, 0x0055), Some(Value::F32(60.0)));
-        assert_eq!(n.write(7, ANALOG_OUTPUT, 0x0055, Value::F32(30.0)), status::SUCCESS);
-        assert_eq!(n.view().dev["fan_duty_cycle"], 1800);
-        assert_eq!(n.write(7, ANALOG_OUTPUT, 0x0055, Value::F32(20.0)), status::INVALID_VALUE);
+        assert_eq!(n.read(7, ANALOG_OUTPUT, 0x0045), Some(Value::F32(1.0)));
+        assert_eq!(n.read(7, ANALOG_OUTPUT, 0x0041), Some(Value::F32(60.0)));
+        assert_eq!(n.read(7, ANALOG_OUTPUT, 0x006A), Some(Value::F32(1.0)));
+        assert!(n.attributes(7, ANALOG_OUTPUT).unwrap().contains(&0x006A));
+        for minutes in [1.0, 15.0, 20.0, 30.0, 45.0, 59.0, 60.0] {
+            assert_eq!(n.write(7, ANALOG_OUTPUT, 0x0055, Value::F32(minutes)), status::SUCCESS);
+            assert_eq!(n.view().dev["fan_duty_cycle"].as_f64(), Some(f64::from(minutes * 60.0)));
+            assert_eq!(n.read(7, ANALOG_OUTPUT, 0x0055), Some(Value::F32(minutes)));
+            assert_eq!(n.view().dev["fan_mode"], "duty-cycle");
+        }
+        for minutes in [0.0, 61.0, 20.5, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(n.write(7, ANALOG_OUTPUT, 0x0055, Value::F32(minutes)), status::INVALID_VALUE);
+            assert_eq!(n.view().dev["fan_duty_cycle"], 3600);
+            assert_eq!(n.view().dev["fan_mode"], "duty-cycle");
+        }
+        assert_eq!(n.write(29, BINARY_OUTPUT, 0x0055, Value::Bool(false)), status::SUCCESS);
+        assert_eq!(n.read(29, BINARY_OUTPUT, 0x0055), Some(Value::Bool(false)));
+        assert_eq!(n.view().dev["fan_duty_cycle"], 3600);
+        assert_eq!(n.write(7, ANALOG_OUTPUT, 0x0055, Value::F32(20.0)), status::SUCCESS);
+        assert_eq!(n.view().dev["fan_duty_cycle"], 1200);
+        assert_eq!(n.view().dev["fan_mode"], "auto");
         // Start and end, hours of the day.
         assert_eq!(n.write(8, ANALOG_OUTPUT, 0x0055, Value::F32(7.0)), status::SUCCESS);
         assert_eq!(n.write(9, ANALOG_OUTPUT, 0x0055, Value::F32(23.0)), status::SUCCESS);

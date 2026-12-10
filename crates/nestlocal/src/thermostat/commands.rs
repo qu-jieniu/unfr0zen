@@ -133,6 +133,11 @@ impl Bridge {
         if name == "paired_sensor" {
             return self.select_paired(arg).inspect_err(|e| logf!("{from}: paired_sensor: {e}"));
         }
+        if matches!(name, "average_members" | "average_mode") {
+            return self
+                .average_command(name, arg, chrono::Utc::now().timestamp())
+                .inspect_err(|e| logf!("{from}: {name}: {e}"));
+        }
         if name == "theme" {
             let themes = self.themes().ok_or("themes are not installed (-themes)")?;
             return themes.pick(arg).inspect_err(|e| logf!("{from}: theme: {e}"));
@@ -484,10 +489,8 @@ impl Bridge {
             "fan_schedule" => device(fields! {"fan_mode" => if on_off(arg)? { "duty-cycle" } else { "auto" }}),
 
             "fan_schedule_minutes" => match arg.parse::<i64>() {
-                Ok(m) if crate::thermostat::bridge::FAN_SCHEDULE_MINUTES.contains(&m) => {
-                    device(fields! {"fan_duty_cycle" => num((m * 60) as f64)})
-                }
-                _ => Err("expected 15, 30, 45 or 60".into()),
+                Ok(m) if (1..=60).contains(&m) => device(fields! {"fan_duty_cycle" => num((m * 60) as f64)}),
+                _ => Err("expected whole minutes, 1-60 (use fan_schedule OFF to disable)".into()),
             },
 
             "fan_schedule_start" | "fan_schedule_end" => {
@@ -670,6 +673,10 @@ impl Bridge {
 
             // Not a bucket: the stand-in sensor's reading (sensor/).
             "external_temperature" => {
+                let _control = self.average_control.lock().unwrap();
+                if self.average_config().enabled {
+                    return Err("external_temperature cannot override local averaging; set average_mode OFF first".into());
+                }
                 let Some(sensor) = self.sensor.get() else {
                     return Err("this unit runs without -external-temperature".into());
                 };
@@ -1032,6 +1039,38 @@ mod tests {
     }
 
     #[test]
+    fn fan_schedule_minutes_and_enable_are_independent() {
+        let b = test_bridge();
+        b.store.merge(
+            "device.S",
+            &fields! {"fan_mode" => "auto", "fan_duty_cycle" => 1200,
+                "fan_duty_start_time" => 25_200, "fan_duty_end_time" => 82_800},
+            0,
+            0,
+            true,
+        );
+        for (name, arg, mode, seconds) in [
+            ("fan_schedule", "ON", "duty-cycle", 1200),
+            ("fan_schedule_minutes", "59", "duty-cycle", 3540),
+            ("fan_schedule", "OFF", "auto", 3540),
+            ("fan_schedule_minutes", "1", "auto", 60),
+        ] {
+            b.apply("mqtt", name, arg).unwrap();
+            let dev = b.store.get("device.S").unwrap();
+            assert_eq!(dev.value["fan_mode"], mode);
+            assert_eq!(dev.value["fan_duty_cycle"], seconds);
+            assert_eq!(dev.value["fan_duty_start_time"], 25_200);
+            assert_eq!(dev.value["fan_duty_end_time"], 82_800);
+        }
+        for arg in ["0", "61", "20.5", "-1"] {
+            assert!(b.apply("mqtt", "fan_schedule_minutes", arg).is_err(), "{arg}");
+        }
+        let dev = b.store.get("device.S").unwrap();
+        assert_eq!(dev.value["fan_mode"], "auto");
+        assert_eq!(dev.value["fan_duty_cycle"], 60);
+    }
+
+    #[test]
     fn arguments_at_and_past_their_limits() {
         let b = test_bridge();
         let field = |name: &str, arg: &str, key: &str| b.fields(name, arg).map(|c| c.unwrap().1[key].clone());
@@ -1075,7 +1114,18 @@ mod tests {
         for (arg, want) in [("ON", Some("duty-cycle")), ("OFF", Some("auto")), ("duty-cycle", None)] {
             assert_eq!(field("fan_schedule", arg, "fan_mode").ok(), want.map(Value::from), "fan_schedule {arg:?}");
         }
-        for (arg, want) in [("15", Some(900)), ("60", Some(3600)), ("20", None), ("0", None), ("90", None)] {
+        for (arg, want) in [
+            ("1", Some(60)),
+            ("15", Some(900)),
+            ("20", Some(1200)),
+            ("59", Some(3540)),
+            ("60", Some(3600)),
+            ("0", None),
+            ("61", None),
+            ("20.5", None),
+            ("20.0", None),
+            ("-1", None),
+        ] {
             assert_eq!(
                 field("fan_schedule_minutes", arg, "fan_duty_cycle").ok(),
                 want.map(Value::from),

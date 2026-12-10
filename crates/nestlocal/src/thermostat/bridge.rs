@@ -30,6 +30,8 @@ pub struct Bridge {
     /// The stand-in sensor, with -external-temperature (sensor/).
     pub sensor: OnceLock<Arc<crate::sensor::Sensor>>,
     sensor_endpoint: OnceLock<()>,
+    pub(crate) average_control: Mutex<()>,
+    pub(crate) average_runtime: OnceLock<()>,
     /// The home screen themes, with -themes (nlclient/theme.rs).
     themes: OnceLock<Arc<crate::nlclient::theme::Catalog>>,
     /// unfr0zen's versions and updates (update/).
@@ -86,6 +88,8 @@ impl Bridge {
             readings: Arc::default(),
             sensor: OnceLock::new(),
             sensor_endpoint: OnceLock::new(),
+            average_control: Mutex::new(()),
+            average_runtime: OnceLock::new(),
             themes: OnceLock::new(),
             updates: OnceLock::new(),
             occupancy: Arc::new(Occupancy::default()),
@@ -168,6 +172,7 @@ impl Bridge {
         s.insert("hold".into(), schedule.hold_until.is_some().into());
         s.insert("hold_duration".into(), schedule.hold_minutes.into());
         s.insert("hold_until".into(), schedule.hold_until.map_or(Value::Null, Value::from));
+        self.average_state(&mut s, chrono::Utc::now().timestamp());
         if let Some((_, Some(reading))) = self.regulating() {
             s.insert("current_temperature".into(), shown(Some(&reading.into())));
         }
@@ -325,9 +330,26 @@ fn hot_water_schedule(dev: &Fields) -> bool {
     sprint(dev.get("hot_water_mode")) != "off"
 }
 
-/// The fan schedule's run times the Nest app offered, minutes per hour (60:
-/// always on).
-pub const FAN_SCHEDULE_MINUTES: [i64; 4] = [15, 30, 45, 60];
+/// The fan schedule's whole-minute run times per hour (60: always on).
+/// Disabling the schedule is a separate switch, not a zero-minute run time.
+/// The original four choices stay first to preserve Matter mode identifiers.
+pub const FAN_SCHEDULE_MINUTES: [i64; 60] = {
+    let mut minutes = [0; 60];
+    minutes[0] = 15;
+    minutes[1] = 30;
+    minutes[2] = 45;
+    minutes[3] = 60;
+    let mut i = 4;
+    let mut minute = 1;
+    while i < minutes.len() {
+        if minute % 15 != 0 {
+            minutes[i] = minute;
+            i += 1;
+        }
+        minute += 1;
+    }
+    minutes
+};
 
 /// Whether the fan follows its schedule: the unit's fan_mode for it.
 fn fan_schedule(dev: &Fields) -> bool {
@@ -877,6 +899,20 @@ pub mod tests {
         assert_eq!(s["fan_schedule"], json!(false));
         assert!(s.get("fan_schedule_minutes").is_none() && s.get("fan_schedule_start").is_none());
         assert_eq!(fan_schedule_time(5400.0), "01:30");
+        assert_eq!(&FAN_SCHEDULE_MINUTES[..4], &[15, 30, 45, 60]);
+        assert!(FAN_SCHEDULE_MINUTES[4..].iter().copied().eq((1..=60).filter(|m| m % 15 != 0)));
+        for minutes in [1, 20, 59, 60] {
+            for enabled in [false, true] {
+                let dev = obj(json!({
+                    "fan_mode": if enabled { "duty-cycle" } else { "auto" },
+                    "fan_duty_cycle": minutes * 60,
+                }));
+                let s = state(&dev, &Fields::new());
+                assert_eq!(s["fan_schedule"], json!(enabled));
+                assert_eq!(s["fan_schedule_minutes"], json!(minutes.to_string()));
+                assert_eq!(switch_on(&dev, "fan_schedule"), enabled);
+            }
+        }
     }
 
     #[test]

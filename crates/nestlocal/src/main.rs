@@ -336,7 +336,7 @@ async fn run(config: flags::Config) {
         )
     });
     let integration = bridge.clone().filter(|_| integrated);
-    if let (Some(bridge), Some(sensor)) = (&integration, &sensor) {
+    if let (Some(bridge), Some(sensor)) = (&bridge, &sensor) {
         bridge.attach_sensor(sensor.clone());
     }
     // Before MQTT starts: its first announcement carries the update entity.
@@ -362,6 +362,14 @@ async fn run(config: flags::Config) {
         brightness::watch(bridge.brightness.clone());
         power::watch(bridge.power.clone());
         bridge.wake_for_boost();
+    }
+    // Averaging is thermostat-local and must keep running with every network
+    // integration disabled or offline.
+    if let Some(bridge) = &bridge {
+        if integration.is_none() && paired_keys.is_some() && sensor.is_some() {
+            eventlog::watch(vec![bridge.readings.clone()], config.event_log.clone().into());
+        }
+        bridge.start_average();
     }
     let mut broker_port = None;
     if let (false, Some(bridge)) = (config.mqtt.is_empty(), &bridge) {

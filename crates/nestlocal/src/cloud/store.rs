@@ -37,6 +37,9 @@ pub struct Object {
     /// Learning restored after suspension, protected until the device reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_learning: Option<RestoredLearning>,
+    /// Thermostat-local averaging intent only; no readings or native key material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_average: Option<crate::sensor::average::Config>,
 }
 
 /// Until `until` (Unix seconds), a device report of another learning value is
@@ -240,7 +243,8 @@ impl Store {
             let catalog = old.is_some_and(|o| o.backplate_selected) != o.backplate_selected
                 || old.map(|o| o.paired_modes.as_slice()).unwrap_or_default() != o.paired_modes
                 || old.and_then(|o| o.local_schedules.as_ref()) != o.local_schedules.as_ref()
-                || old.and_then(|o| o.restored_learning.as_ref()) != o.restored_learning.as_ref();
+                || old.and_then(|o| o.restored_learning.as_ref()) != o.restored_learning.as_ref()
+                || old.and_then(|o| o.local_average.as_ref()) != o.local_average.as_ref();
             if !changed && !catalog {
                 return Ok((o, false));
             }
@@ -299,7 +303,8 @@ impl Store {
                 let local_changed = old.is_some_and(|o| o.backplate_selected) != o.backplate_selected
                     || old.map(|o| o.paired_modes.as_slice()).unwrap_or_default() != o.paired_modes
                     || old.and_then(|old| old.local_schedules.as_ref()) != o.local_schedules.as_ref()
-                    || old.and_then(|old| old.restored_learning.as_ref()) != o.restored_learning.as_ref();
+                    || old.and_then(|old| old.restored_learning.as_ref()) != o.restored_learning.as_ref()
+                    || old.and_then(|old| old.local_average.as_ref()) != o.local_average.as_ref();
                 if value_changed || local_changed {
                     if value_changed {
                         o.revision += 1;

@@ -49,6 +49,9 @@ use crate::system::clock;
 use crate::thermostat::bridge::{eco_targets, hot_water_boost, hot_water_boost_step, Bridge};
 use crate::thermostat::commands::LOCK_PIN_HASH;
 
+/// Match the native physical sensor silence window (sensor/readings.rs).
+const PAIRED_SENSOR_FRESHNESS: i64 = 693;
+
 /// A shared theme installer request; direct MQTT also receives its published status.
 struct ThemeRequest {
     request: Value,
@@ -254,7 +257,25 @@ impl Bridge {
     /// not one per bucket with the others not yet in.
     async fn publish_changes(self: Arc<Self>) {
         loop {
-            self.mqtt.state_due.notified().await;
+            let now = chrono::Utc::now().timestamp();
+            let expiry = self
+                .paired_menu()
+                .choices
+                .iter()
+                .filter(|choice| choice.id != "backplate")
+                .filter_map(|choice| {
+                    let bucket = format!("kryptonite.{}", choice.id);
+                    if self.sensor.get().is_some_and(|sensor| sensor.bucket == bucket) {
+                        return None;
+                    }
+                    self.paired_sensor_battery(&bucket, now).map(|(_, expires)| expires)
+                })
+                .min();
+            tokio::select! {
+                _ = self.mqtt.state_due.notified() => {}
+                _ = tokio::time::sleep(Duration::from_secs(expiry.map_or(0, |at| (at - now) as u64))),
+                    if expiry.is_some() => {}
+            }
             self.publish_state();
         }
     }
@@ -430,6 +451,7 @@ impl Bridge {
     pub fn woke(&self) {
         self.mqtt.wakes.fetch_add(1, Ordering::Relaxed);
         self.mqtt.boost_check.notify_one();
+        self.mqtt.state_due.notify_one();
         if let Some(c) = self.mqtt.client.get() {
             c.woke();
         }
@@ -593,6 +615,7 @@ impl Bridge {
         if let Some(source) = self.temperature_source() {
             shown.insert("temperature_source".into(), source.into());
         }
+        shown.insert("paired_sensor_readings".into(), self.paired_sensor_readings(chrono::Utc::now().timestamp()));
         let menu = self.paired_menu();
         if menu.choices.len() > 1 {
             shown.insert("paired_sensor".into(), menu.selected.into());
@@ -612,6 +635,50 @@ impl Bridge {
         shown
     }
 
+    /// Physical pucks only: neither the regulating temperature nor the
+    /// synthetic thermometer is evidence of another sensor's reading.
+    fn paired_sensor_readings(&self, now: i64) -> Value {
+        let external = self.sensor.get().map(|s| s.bucket.as_str());
+        let readings = self
+            .paired_menu()
+            .choices
+            .into_iter()
+            .filter(|choice| choice.id != "backplate")
+            .filter_map(|choice| {
+                let bucket = format!("kryptonite.{}", choice.id);
+                if Some(bucket.as_str()) == external {
+                    return None;
+                }
+                let temperature = self
+                    .readings
+                    .temperature(&bucket, now)
+                    .filter(|v| v.is_finite() && (-30.0..=60.0).contains(v));
+                Some((choice.id, serde_json::json!({
+                    "temperature": temperature,
+                    // REST kryptonite battery_level is percentage, not the
+                    // display's voltage or a trailing KR1Data token.
+                    "battery_level": self.paired_sensor_battery(&bucket, now).map(|(level, _)| level),
+                })))
+            })
+            .collect();
+        Value::Object(readings)
+    }
+
+    /// Only the named REST sensor schema establishes battery percentage and
+    /// its Unix-seconds observation time. Native KR1Data does not establish
+    /// either field: without them this measurement remains unavailable.
+    fn paired_sensor_battery(&self, bucket: &str, now: i64) -> Option<(f64, i64)> {
+        let sensor = self.store.get(bucket)?;
+        let level = sensor.value.get("battery_level")?.as_f64()?;
+        let at = sensor.value.get("last_updated_at")?.as_i64()?;
+        if !level.is_finite() || !(0.0..=100.0).contains(&level)
+            || !(0..PAIRED_SENSOR_FRESHNESS).contains(&now.checked_sub(at)?)
+        {
+            return None;
+        }
+        Some((level, at.checked_add(PAIRED_SENSOR_FRESHNESS)?))
+    }
+
     /// Handles one command: the change it makes is merged into this unit's
     /// bucket, which then reaches nlclient on its held subscribe.
     pub fn command(&self, topic: &str, payload: &[u8]) {
@@ -626,6 +693,14 @@ impl client::Handler for Bridge {
         Bridge::connected(self);
     }
     fn message(&self, topic: &str, payload: &[u8], retained: bool) {
+        if retained
+            && matches!(
+                topic.strip_prefix(&self.mqtt.base),
+                Some("/set/average_members" | "/set/average_mode")
+            )
+        {
+            return logf!("mqtt: {topic}: ignored retained averaging configuration");
+        }
         if retained && topic.strip_prefix(&self.mqtt.base) == Some("/set/theme_install") {
             return logf!("mqtt: {topic}: ignored retained theme deployment command");
         }

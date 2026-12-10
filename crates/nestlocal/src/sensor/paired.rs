@@ -207,6 +207,8 @@ impl crate::thermostat::bridge::Bridge {
     }
 
     pub fn select_paired(&self, id: &str) -> Result<(), String> {
+        let _control = self.average_control.lock().unwrap();
+        let mut disabled_average = false;
         let sensor = self.sensor.get();
         let mut deferred = None;
         self.store.update(&format!("rcs_settings.{}", self.serial), 0, 0, false, |_, o| {
@@ -217,6 +219,12 @@ impl crate::thermostat::bridge::Bridge {
                 .find(|c| c.id.eq_ignore_ascii_case(id) || c.display() == id)
                 .ok_or("temperature sensor unavailable")?;
             o.backplate_selected = choice.id == "backplate";
+            if sensor.is_none_or(|s| s.bucket != format!("kryptonite.{}", choice.id)) {
+                if let Some(average) = &mut o.local_average {
+                    disabled_average = average.enabled;
+                    average.enabled = false;
+                }
+            }
             let bucket = format!("kryptonite.{}", choice.id);
             deferred = sensor.filter(|s| {
                 s.bucket == bucket
@@ -232,6 +240,11 @@ impl crate::thermostat::bridge::Bridge {
             });
             Ok(())
         })?;
+        if disabled_average {
+            if let Some(sensor) = sensor {
+                sensor.expire();
+            }
+        }
         if let Some(sensor) = deferred {
             sensor.select_when_ready(&self.store, &self.serial);
         }

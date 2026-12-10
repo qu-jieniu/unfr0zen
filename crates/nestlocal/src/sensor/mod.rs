@@ -8,6 +8,7 @@
 //! RCS input (socket.rs) on gen 1 and gen 2. All use the same paired identity
 //! and room assignment through nlclient's cloud buckets.
 
+pub mod average;
 pub mod beacon;
 pub mod chip;
 pub mod hci;
@@ -267,6 +268,19 @@ impl Sensor {
         }
         self.publish_changes(true);
         Ok(())
+    }
+
+    /// Withdraw ordinary input immediately, including a pending sample.
+    /// Do not reintroduce an old built-in temperature after withdrawal.
+    pub fn expire(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.reading = None;
+            state.pending = false;
+            state.last_beacon = None;
+            state.introduced = true;
+        }
+        self.publish_changes(true);
     }
 
     /// Whether a reading has come since nestlocal started.
@@ -688,7 +702,6 @@ pub fn withdraw(path: &Path, store: &Store, serial: &str) {
 }
 
 /// Whether nlclient has this sensor selected, as opposed to the backplate.
-#[cfg(test)]
 pub fn selected(store: &Store, serial: &str, bucket: &str) -> bool {
     store
         .get(&format!("rcs_settings.{serial}"))

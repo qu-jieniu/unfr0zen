@@ -27,6 +27,58 @@
 > tests. unfr0zen comes **without any warranty**: you use it at your own risk
 > ([Disclaimers](#disclaimers)).
 
+## Home Assistant sensor-parity fork
+
+This fork's `ha-sensor-parity` branch starts from upstream **v0.6.4**. It targets
+a Learning Thermostat **3rd generation, firmware 6.5-14**, with previously
+paired Nest room sensors, Home Assistant over MQTT and an independent Apple
+Home connection over Matter/Wi-Fi.
+
+The application-layer changes are:
+
+- Separate MQTT temperature and battery entities for each physical paired sensor,
+  identified by its sensor ID rather than its room label. Missing, invalid or
+  stale values are unavailable, never zero or a copy of another sensor's reading.
+- Fan circulation in every whole minute from **1 to 60**; the existing separate
+  fan-schedule switch disables circulation. Historical Matter fan mode handles
+  keep their meanings.
+- Opt-in **thermostat-local averaging**, not Google-native averaging and not an HA
+  automation. It requires the existing external-temperature support and an
+  explicit group of at least two physical paired sensors. All members must have
+  fresh readings; otherwise the built-in thermometer is the fallback. Membership
+  and intent persist, but old temperature samples are not replayed after restart.
+
+Battery reporting only accepts a genuine sensor `battery_level` percentage with
+a fresh Unix-seconds `last_updated_at`. Those named fields are established in the
+legacy sensor API; their delivery by the modified thermostat still needs hardware
+verification. No opaque event-log column is interpreted as battery data.
+
+These source changes are **not a hardware-validated firmware release**. Rooting,
+recovery, pairing-key handling and Bluetooth encryption code are unchanged.
+Google/Nest app control is not retained by the full local-control installation.
+Apple commissioning with upstream's uncertified Matter attestation remains an
+acceptance gate, not a guarantee.
+
+Before a live cutover, verify sensor freshness/batteries, averaging fallback and
+manual override, native fan scheduling, and control with HA and MQTT unavailable.
+Keep schedules on the thermostat and a compatible replacement heating controller
+available. MQTT command topics require authenticated, scoped access; do not
+retain commands or expose the device through HASS Bridge after direct Apple
+pairing. Do not enable global MQTT discovery or change existing HA entities merely
+to evaluate this fork.
+
+Source verification: Linux x86-64, Rust 1.96.0, production
+`cargo check --locked -p nestlocal --bin nestlocal` and the nestlocal application
+test suite (**598 passed, 1 ignored**). These checks ran in an isolated rootless
+container with no device access; no firmware image was built or installed.
+
+MQTT exposes **Use local average**, **Local average sensor IDs** (a JSON array),
+and **Local average temperature**. Explicit MQTT/Matter sensor selections end
+averaging. Native-dial selection is inferred from the unit's reported state with
+the existing startup grace period; its behavior, especially during startup or an
+already-active fallback, must be checked on hardware before deployment.
+
+
 ## More from the thermostat you already own
 
 Keep working hardware useful. The line to Nest's cloud comes out, and three go

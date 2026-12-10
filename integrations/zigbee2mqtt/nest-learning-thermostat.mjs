@@ -1552,9 +1552,9 @@ const definition = {
           .numeric("fan_schedule_minutes", ea.ALL)
           .withLabel("Fan schedule run time")
           .withUnit("min/h")
-          .withValueMin(15)
+          .withValueMin(1)
           .withValueMax(60)
-          .withValueStep(15)
+          .withValueStep(1)
           .withCategory("config")
           .withHomeAssistant({ icon: "mdi:fan-clock" })
           .withDescription("Minutes of each hour the fan runs on its schedule (60: always)"),
