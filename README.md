@@ -69,14 +69,28 @@ to evaluate this fork.
 
 Source verification: Linux x86-64, Rust 1.96.0, production
 `cargo check --locked -p nestlocal --bin nestlocal` and the nestlocal application
-test suite (**598 passed, 1 ignored**). These checks ran in an isolated rootless
-container with no device access; no firmware image was built or installed.
+test suite (**601 passed, 1 ignored**, including the independent-review recovery
+regressions). These checks ran in an isolated rootless container with no device
+access; no firmware image was built or installed. Independent re-review found no
+remaining actionable source defects in the follow-up; this is not hardware approval.
 
 MQTT exposes **Use local average**, **Local average sensor IDs** (a JSON array),
 and **Local average temperature**. Explicit MQTT/Matter sensor selections end
 averaging. Native-dial selection is inferred from the unit's reported state with
 the existing startup grace period; its behavior, especially during startup or an
 already-active fallback, must be checked on hardware before deployment.
+
+Native-dial detection currently uses evidence that a virtual reading was sent,
+not confirmation that the native controller received it. A dial choice during an
+already-active backplate fallback can be indistinguishable from that fallback.
+The event-log timestamps are interpreted as UTC and still require device-side
+confirmation. These are hardware acceptance gates, not guarantees supplied by
+the offline tests.
+
+Turning local averaging OFF releases its fallback-only reselection suppression,
+so subsequent ordinary external input can regulate again. Without the external
+input carrier, saved averaging intent does not change native sensor selection;
+OFF still clears that intent, while ON and membership edits remain unsupported.
 
 
 ## More from the thermostat you already own

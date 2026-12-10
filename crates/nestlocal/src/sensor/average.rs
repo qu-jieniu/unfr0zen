@@ -70,9 +70,9 @@ impl Bridge {
             sensor.expire();
         }
         self.store.update(&format!("rcs_settings.{}", self.serial), 0, 0, false, |_, o| {
-            // Suppress the ordinary first-sample/startup reselection until all
-            // configured physical inputs are fresh again.
-            o.backplate_selected = true;
+            // Suppress reselection only while an enabled average is waiting
+            // for fresh inputs. OFF must restore ordinary external input.
+            o.backplate_selected = o.local_average.as_ref().is_some_and(|config| config.enabled);
             o.value.extend(fields! {
                 "active_rcs_sensors" => Vec::<Value>::new(),
                 "rcs_control_setting" => "OFF",
@@ -85,6 +85,9 @@ impl Bridge {
     }
 
     fn refresh_average_locked(&self, now: i64) -> Result<(), String> {
+        let Some(sensor) = self.sensor.get() else {
+            return Ok(());
+        };
         let config = self.average_config();
         if !config.enabled {
             return Ok(());
@@ -92,7 +95,6 @@ impl Bridge {
         let Some(mean) = self.average_mean(&config, now) else {
             return self.average_fallback();
         };
-        let sensor = self.sensor.get().ok_or("this unit runs without -external-temperature")?;
         // Refill the normal input even when the mean did not change. Native
         // readings, not incoming MQTT traffic, determine its freshness.
         sensor.set(mean)?;
@@ -114,10 +116,10 @@ impl Bridge {
 
     pub(crate) fn average_command(&self, name: &str, arg: &str, now: i64) -> Result<(), String> {
         let _control = self.average_control.lock().unwrap();
-        self.sensor.get().ok_or("local averaging requires existing -external-temperature support")?;
         let mut config = self.average_config();
         match name {
             "average_members" => {
+                self.sensor.get().ok_or("local averaging requires existing -external-temperature support")?;
                 config.members = serde_json::from_str::<Vec<String>>(arg)
                     .map_err(|_| "expected a JSON array of physical paired sensor IDs")?
                     .into_iter()
@@ -128,6 +130,7 @@ impl Bridge {
             "average_mode" => {
                 config.enabled = crate::thermostat::commands::on_off(arg)?;
                 if config.enabled {
+                    self.sensor.get().ok_or("local averaging requires existing -external-temperature support")?;
                     self.average_members_valid(&config.members)?;
                 }
             }
@@ -136,9 +139,12 @@ impl Bridge {
         let was_enabled = self.average_config().enabled;
         self.store.update(&format!("rcs_settings.{}", self.serial), 0, 0, false, |_, o| {
             o.local_average = Some(config.clone());
+            if was_enabled && !config.enabled {
+                o.backplate_selected = false;
+            }
             Ok(())
         })?;
-        if was_enabled && !config.enabled {
+        if was_enabled && !config.enabled && self.sensor.get().is_some() {
             self.average_fallback()?;
         }
         self.refresh_average_locked(now)
@@ -370,6 +376,7 @@ mod tests {
         b.apply("mqtt", "average_mode", "OFF").unwrap();
         b.apply("mqtt", "external_temperature", "23").unwrap();
         assert_eq!(sensor.reading(), Some(23.0));
+        assert!(super::super::selected(&b.store, "S", &sensor.bucket));
     }
 
     #[test]
@@ -436,7 +443,7 @@ mod tests {
 
     #[test]
     fn average_metadata_only_edits_publish_and_persist_without_native_pushes() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
         let (dir, original, sensor) = configured();
         let path = dir.path().join("metadata-store");
         std::fs::write(&path, serde_json::to_vec(&original.store.all()).unwrap()).unwrap();
@@ -446,23 +453,26 @@ mod tests {
         b.select_paired("backplate").unwrap();
         let before = b.store.get("rcs_settings.S").unwrap();
         let (mut receiver, _subscription) = b.store.subscribe();
-        let published = Arc::new(AtomicUsize::new(0));
+        let published = Arc::new(Mutex::new(None));
         let watched = published.clone();
         b.store.watch(move |o| {
             if o.key == "rcs_settings.S" {
-                watched.fetch_add(1, Ordering::Relaxed);
+                *watched.lock().unwrap() = o.local_average.clone();
             }
         });
         b.average_command("average_members", &json!([IDS[0], IDS[1]]).to_string(), NOW).unwrap();
         let reloaded = Store::new(&path).get("rcs_settings.S").unwrap();
-        assert_eq!(reloaded.local_average.unwrap(), Config {members: vec![IDS[0].into(), IDS[1].into()], enabled: false});
-        assert_eq!(published.load(Ordering::Relaxed), 1);
+        let mut expected = Config {members: vec![IDS[0].into(), IDS[1].into()], enabled: false};
+        assert_eq!(reloaded.local_average, Some(expected.clone()));
+        assert_eq!(*published.lock().unwrap(), Some(expected.clone()));
         b.average_command("average_mode", "ON", NOW).unwrap();
         assert!(Store::new(&path).get("rcs_settings.S").unwrap().local_average.unwrap().enabled);
-        assert_eq!(published.load(Ordering::Relaxed), 2);
+        expected.enabled = true;
+        assert_eq!(*published.lock().unwrap(), Some(expected.clone()));
         b.average_command("average_mode", "OFF", NOW).unwrap();
         assert!(!Store::new(&path).get("rcs_settings.S").unwrap().local_average.unwrap().enabled);
-        assert_eq!(published.load(Ordering::Relaxed), 3);
+        expected.enabled = false;
+        assert_eq!(*published.lock().unwrap(), Some(expected));
         let after = b.store.get("rcs_settings.S").unwrap();
         assert_eq!(before.value, after.value);
         assert_eq!(before.revision, after.revision);
@@ -525,5 +535,105 @@ mod tests {
         fill(&restart, NOW + 2);
         restart.refresh_average(NOW + 2).unwrap();
         assert_eq!(new_sensor.reading(), Some(21.0));
+    }
+
+    #[test]
+    fn average_off_releases_fallback_suppression_and_external_input_can_select_after_restart() {
+        let (dir, original, sensor) = configured();
+        let path = dir.path().join("off-recovery-store");
+        std::fs::write(&path, serde_json::to_vec(&original.store.all()).unwrap()).unwrap();
+        let b = Bridge::new("nestlocal", "homeassistant", "S", Store::new(&path), original.outdoor.clone(),
+            None, false, crate::thermostat::naming::Naming::load("/nonexistent/nestlocal-ha.json", "S", None, None));
+        b.attach_sensor(sensor.clone());
+        fill(&b, NOW);
+        b.average_command("average_mode", "ON", NOW).unwrap();
+        b.refresh_average(NOW + 693).unwrap();
+        fallback(&b, &sensor, NOW + 693);
+        assert!(b.store.get("rcs_settings.S").unwrap().backplate_selected);
+
+        b.average_command("average_mode", "OFF", NOW + 694).unwrap();
+        let saved = Store::new(&path).get("rcs_settings.S").unwrap();
+        assert!(!saved.backplate_selected);
+        assert!(!saved.local_average.unwrap().enabled);
+        let restart = Bridge::new("nestlocal", "homeassistant", "S", Store::new(&path), b.outdoor.clone(),
+            None, false, crate::thermostat::naming::Naming::load("/nonexistent/nestlocal-ha.json", "S", None, None));
+        let new_sensor = Sensor::open(&dir.path().join("identity"), "S", &dir.path().join("settings"),
+            Duration::from_secs(60)).unwrap();
+        restart.attach_sensor(new_sensor.clone());
+        restart.apply("mqtt", "external_temperature", "23").unwrap();
+        assert_eq!(new_sensor.reading(), Some(23.0));
+        assert!(super::super::selected(&restart.store, "S", &new_sensor.bucket));
+        assert!(!restart.average_config().enabled);
+    }
+
+    #[test]
+    fn average_without_carrier_preserves_native_selection_and_off_clears_saved_intent() {
+        let (dir, original, _sensor) = configured();
+        fill(&original, NOW);
+        original.average_command("average_mode", "ON", NOW).unwrap();
+        // The next process has no external input carrier, but has a native
+        // physical sensor choice and an old enabled averaging intent.
+        original.store.merge("rcs_settings.S", &fields! {
+            "active_rcs_sensors" => [format!("kryptonite.{}", IDS[1])],
+            "rcs_control_setting" => "OVERRIDE",
+        }, 0, 0, true);
+        let path = dir.path().join("missing-carrier-store");
+        std::fs::write(&path, serde_json::to_vec(&original.store.all()).unwrap()).unwrap();
+        let restart = Bridge::new("nestlocal", "homeassistant", "S", Store::new(&path), original.outdoor.clone(),
+            None, false, crate::thermostat::naming::Naming::load("/nonexistent/nestlocal-ha.json", "S", None, None));
+        let before = restart.store.get("rcs_settings.S").unwrap();
+        let (mut updates, _subscription) = restart.store.subscribe();
+        assert!(restart.average_config().enabled);
+        restart.start_average();
+        restart.refresh_average(NOW + 30).unwrap();
+        assert_eq!(restart.paired_menu().selected.as_deref(), Some(IDS[1]));
+        let after_start = restart.store.get("rcs_settings.S").unwrap();
+        assert_eq!(after_start.value, before.value);
+        assert_eq!(after_start.backplate_selected, before.backplate_selected);
+
+        restart.apply("mqtt", "average_mode", "OFF").unwrap();
+        assert!(!restart.average_config().enabled);
+        assert!(!Store::new(&path).get("rcs_settings.S").unwrap().local_average.unwrap().enabled);
+        assert!(restart.apply("mqtt", "average_mode", "ON").is_err());
+        assert!(restart.apply("mqtt", "average_members", &json!(IDS).to_string()).is_err());
+        let after_off = restart.store.get("rcs_settings.S").unwrap();
+        assert_eq!(after_off.value, before.value);
+        assert_eq!(after_off.revision, before.revision);
+        assert_eq!(after_off.timestamp, before.timestamp);
+        assert_eq!(after_off.backplate_selected, before.backplate_selected);
+        assert_eq!(restart.paired_menu().selected.as_deref(), Some(IDS[1]));
+        assert!(matches!(updates.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn average_off_without_carrier_releases_saved_fallback_before_carrier_returns() {
+        let (dir, original, _sensor) = configured();
+        original.average_command("average_mode", "ON", NOW).unwrap();
+        assert!(original.store.get("rcs_settings.S").unwrap().backplate_selected);
+        let path = dir.path().join("carrier-restoration-store");
+        std::fs::write(&path, serde_json::to_vec(&original.store.all()).unwrap()).unwrap();
+        let absent = Bridge::new("nestlocal", "homeassistant", "S", Store::new(&path), original.outdoor.clone(),
+            None, false, crate::thermostat::naming::Naming::load("/nonexistent/nestlocal-ha.json", "S", None, None));
+        let before = absent.store.get("rcs_settings.S").unwrap();
+        let (mut updates, _subscription) = absent.store.subscribe();
+        absent.start_average();
+        absent.apply("mqtt", "average_mode", "OFF").unwrap();
+        let saved = Store::new(&path).get("rcs_settings.S").unwrap();
+        assert!(!saved.local_average.as_ref().unwrap().enabled);
+        assert!(!saved.backplate_selected);
+        assert_eq!(saved.value, before.value);
+        assert_eq!(saved.revision, before.revision);
+        assert_eq!(saved.timestamp, before.timestamp);
+        assert!(matches!(updates.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        let restored = Bridge::new("nestlocal", "homeassistant", "S", Store::new(&path), absent.outdoor.clone(),
+            None, false, crate::thermostat::naming::Naming::load("/nonexistent/nestlocal-ha.json", "S", None, None));
+        let carrier = Sensor::open(&dir.path().join("identity"), "S", &dir.path().join("settings"),
+            Duration::from_secs(60)).unwrap();
+        restored.attach_sensor(carrier.clone());
+        restored.apply("mqtt", "external_temperature", "23").unwrap();
+        assert_eq!(carrier.reading(), Some(23.0));
+        assert!(super::super::selected(&restored.store, "S", &carrier.bucket));
+        assert!(!restored.average_config().enabled);
     }
 }
